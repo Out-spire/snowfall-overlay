@@ -1,0 +1,12 @@
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+*.app
+config.ini
+.vs/
+build/
+dist/

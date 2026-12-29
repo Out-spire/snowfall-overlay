@@ -1,0 +1,143 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Windows (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+          - arch: x86
+            runner: windows-latest
+          - arch: arm64
+            runner: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Windows (${{ matrix.arch }})
+        shell: cmd
+        run: |
+          if "${{ matrix.arch }}"=="arm64" (
+            for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -prerelease -products * -property installationPath`) do (
+              call "%%i\VC\Auxiliary\Build\vcvarsall.bat" arm64
+            )
+            if not exist "dist\windows-arm64" mkdir "dist\windows-arm64"
+            cl /nologo /utf-8 /std:c++17 /O2 /MT /W4 /EHsc /DUNICODE /D_UNICODE src\windows\main_win.cpp /Fe:dist\windows-arm64\SnowfallOverlay.exe /Fo:dist\windows-arm64\main_win.obj /link /SUBSYSTEM:WINDOWS
+            del /q dist\windows-arm64\main_win.obj
+          ) else (
+            scripts\build_windows.bat ${{ matrix.arch }}
+          )
+
+      - name: Package Windows artifact
+        shell: pwsh
+        run: |
+          $arch = "${{ matrix.arch }}"
+          $out = "dist/SnowfallOverlay-windows-$arch.zip"
+          Compress-Archive -Path "dist/windows-$arch/SnowfallOverlay.exe", "README.md", "LICENSE" -DestinationPath $out -Force
+          Copy-Item "dist/windows-$arch/SnowfallOverlay.exe" "dist/SnowfallOverlay-windows-$arch.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}
+          path: |
+            dist/SnowfallOverlay-windows-${{ matrix.arch }}.exe
+            dist/SnowfallOverlay-windows-${{ matrix.arch }}.zip
+
+  build-macos:
+    name: macOS (Universal arm64 + x86_64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build macOS Universal .app
+        run: |
+          chmod +x scripts/build_macos.sh
+          ./scripts/build_macos.sh
+
+      - name: Package macOS artifact
+        run: |
+          cd dist/macos-universal
+          ditto -c -k --sequesterRsrc --keepParent SnowfallOverlay.app "../SnowfallOverlay-macos-universal.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: |
+            dist/SnowfallOverlay-macos-universal.dmg
+            dist/SnowfallOverlay-macos-universal.zip
+
+  build-linux:
+    name: Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config \
+            libx11-dev libxrandr-dev libxext-dev libxfixes-dev \
+            libgl-dev libegl-dev libgles-dev \
+            libwayland-dev wayland-protocols
+
+      - name: Build Linux (${{ matrix.arch }})
+        run: |
+          chmod +x scripts/build_linux.sh
+          ./scripts/build_linux.sh ${{ matrix.arch }}
+
+      - name: Package Linux artifact
+        run: |
+          cp scripts/install_linux.sh "dist/linux-${{ matrix.arch }}/install.sh"
+          chmod +x "dist/linux-${{ matrix.arch }}/install.sh"
+          cp README.md LICENSE "dist/linux-${{ matrix.arch }}/"
+          tar -czf "dist/SnowfallOverlay-linux-${{ matrix.arch }}.tar.gz" \
+            -C "dist/linux-${{ matrix.arch }}" snowfall-overlay install.sh README.md LICENSE
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/SnowfallOverlay-linux-${{ matrix.arch }}.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ build-windows, build-macos, build-linux ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*
